@@ -11,7 +11,7 @@
 # ---------------------------------------------------------------------------
 llm:
   # Your API key (or set OPENAI_API_KEY environment variable)
-  api_key: "sk-2b654d903aa74b7e970c38d4695dc5fd"
+  api_key: ""
 
   # Base URL for OpenAI-compatible API (or set OPENAI_BASE_URL env var)
   base_url: "https://api.deepseek.com"
