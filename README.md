@@ -39,8 +39,8 @@
 
 ```bash
 cd /Users/yuz/Work/Projects/clinical_trial_agent
-python -m venv .venv
-source .venv/bin/activate
+conda create -n ctagent
+conda activate ctagent
 pip install -r requirements.txt
 ```
 
