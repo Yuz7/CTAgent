@@ -28,21 +28,23 @@ class LLMReasoner:
     def __init__(self, config):
         self.config = config
         self.client = None
-        if config.llm_api_key and not config.dry_run:
-            try:
-                from openai import OpenAI
+        try:
+            from openai import OpenAI
 
-                self.client = OpenAI(
-                    api_key=config.llm_api_key,
-                    base_url=config.llm_base_url,
-                )
-            except ImportError:
-                print(
-                    "Warning: openai package not installed. "
-                    "LLM parsing will be unavailable. Install with: pip install openai"
-                )
-            except Exception as e:
-                print(f"Warning: Could not initialize OpenAI client: {e}")
+            self.client = OpenAI(
+                api_key=config.llm_api_key,
+                # temporature=config.llm_temperature,
+                base_url=config.llm_base_url,
+            )
+            
+            print(f"LLMReasoner initialized with model {config.llm_model}")
+        except ImportError:
+            print(
+                "Warning: openai package not installed. "
+                "LLM parsing will be unavailable. Install with: pip install openai"
+            )
+        except Exception as e:
+            print(f"Warning: Could not initialize OpenAI client: {e}")
 
     def parse(self, user_input: str) -> Dict[str, Any]:
         """
@@ -78,6 +80,7 @@ class LLMReasoner:
         )
 
         content = response.choices[0].message.content
+        
         json_match = re.search(r"```(?:json)?\s*([\s\S]*?)```", content)
         if json_match:
             content = json_match.group(1)

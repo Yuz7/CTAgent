@@ -508,7 +508,9 @@ class ClinicalTrialAgent:
             parameters["dropout_rate"] = evidence["dropout_rate"].get("value")
 
         effect_evidence = evidence.get("effect_size")
-        endpoint_type = (parameters.get("endpoint_type") or parsed.get("endpoint_type") or "").lower()
+        endpoint_type = self._normalize_endpoint_type_value(
+            parameters.get("endpoint_type") or parsed.get("endpoint_type") or ""
+        )
         if "effect_size" in fields_to_fill and effect_evidence:
             effect_type = effect_evidence.get("type")
             effect_value = effect_evidence.get("value")
@@ -635,7 +637,9 @@ class ClinicalTrialAgent:
     def _missing_continuous_effect_fields(self, parsed: Dict[str, Any]) -> List[str]:
         """Return missing continuous effect inputs that should be recommended by LLM."""
         parameters = parsed.get("parameters", {}) or {}
-        endpoint_type = (parameters.get("endpoint_type") or parsed.get("endpoint_type") or "").lower()
+        endpoint_type = self._normalize_endpoint_type_value(
+            parameters.get("endpoint_type") or parsed.get("endpoint_type") or ""
+        )
         if endpoint_type != "continuous":
             return []
 
@@ -1001,7 +1005,9 @@ Return ONLY JSON:
     def _fallback_sample_size_design_type(parsed: Dict[str, Any]) -> str:
         """Conservative fallback when neither user evidence nor LLM evidence is available."""
         phase = str(parsed.get("phase") or "").lower()
-        endpoint_type = str(parsed.get("endpoint_type") or "").lower()
+        endpoint_type = ClinicalTrialAgent._normalize_endpoint_type_value(
+            parsed.get("endpoint_type") or ""
+        )
         endpoint = str(parsed.get("endpoint") or "").lower()
 
         if "phase3" in phase.replace(" ", "") and endpoint_type == "time_to_event":
@@ -1291,7 +1297,7 @@ Rules:
 
         sample_size_design_type alone is not enough:
         - fixed + continuous/binary + superiority can use pwr
-        - fixed + time_to_event or NI/equivalence should use a clinical-trial package
+        - fixed + NI/equivalence should use a clinical-trial package
         - group sequential should use gsDesign
         - SSR/adaptive should use rpact
         """
@@ -1543,7 +1549,9 @@ cat(result_json)
             "binary": EndpointType.BINARY,
             "time_to_event": EndpointType.TIME_TO_EVENT,
         }
-        ep_str = (p.get("endpoint_type") or parsed.get("endpoint_type") or "continuous").lower()
+        ep_str = self._normalize_endpoint_type_value(
+            p.get("endpoint_type") or parsed.get("endpoint_type") or "continuous"
+        )
         endpoint_type = ep_map.get(ep_str, EndpointType.CONTINUOUS)
         logger.debug("Resolved endpoint_type: %s → %s", ep_str, endpoint_type.value)
 
@@ -1578,6 +1586,34 @@ cat(result_json)
                 kwargs[key] = p[key]
 
         return SampleSizeParams(**kwargs)
+
+    @staticmethod
+    def _normalize_endpoint_type_value(value: Any) -> str:
+        """Normalize LLM/CT.gov endpoint type aliases before enum mapping."""
+        if value is None:
+            return "continuous"
+
+        value_norm = str(value).strip().lower()
+        value_norm = value_norm.replace("-", "_").replace(" ", "_")
+        value_norm = value_norm.replace("__", "_")
+
+        aliases = {
+            "time_to_event_endpoint": "time_to_event",
+            "time_to_event_outcome": "time_to_event",
+            "time_to_endpoint": "time_to_event",
+            "survival": "time_to_event",
+            "survival_endpoint": "time_to_event",
+            "overall_survival": "time_to_event",
+            "progression_free_survival": "time_to_event",
+            "event_free_survival": "time_to_event",
+            "binary_endpoint": "binary",
+            "dichotomous": "binary",
+            "proportion": "binary",
+            "rate": "binary",
+            "continuous_endpoint": "continuous",
+            "numeric": "continuous",
+        }
+        return aliases.get(value_norm, value_norm)
 
     def _validate(
         self, params: SampleSizeParams, parsed: Dict[str, Any]
@@ -1649,49 +1685,3 @@ cat(result_json)
                 )
 
         return warnings
-
-
-# ──────────────────────────────────────────────
-# Convenience function
-# ──────────────────────────────────────────────
-
-def quick_calc(
-    study_design: str = "superiority",
-    endpoint_type: str = "continuous",
-    alpha: float = 0.05,
-    power: float = 0.80,
-    delta: Optional[float] = None,
-    sigma: Optional[float] = None,
-    p_control: Optional[float] = None,
-    p_treatment: Optional[float] = None,
-    hazard_ratio: Optional[float] = None,
-    margin: Optional[float] = None,
-    dropout_rate: float = 0.10,
-    allocation_ratio: float = 1.0,
-    sided: str = "two-sided",
-) -> RSampleSizeResult:
-    """
-    Quick sample size calculation with explicit parameters.
-    Bypasses the LLM parsing and knowledge base matching, and calls the
-    configured R package route.
-    """
-    agent = ClinicalTrialAgent(config=load_config(dry_run=True))
-    params = SampleSizeParams(
-        study_design=StudyDesign(study_design),
-        endpoint_type=EndpointType(endpoint_type),
-        sided=Sided(sided),
-        alpha=alpha,
-        power=power,
-        delta=delta,
-        sigma=sigma,
-        p_control=p_control,
-        p_treatment=p_treatment,
-        hazard_ratio=hazard_ratio,
-        margin=margin,
-        dropout_rate=dropout_rate,
-        allocation_ratio=allocation_ratio,
-    )
-    return agent._calculate_sample_size_with_r(
-        params=params,
-        parsed={"sample_size_design_type": "fixed_sample_size"},
-    )

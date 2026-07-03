@@ -91,50 +91,18 @@ Examples:
         nargs="?",
         help="Clinical trial description in natural language",
     )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Skip LLM parsing and return empty parsed fields",
-    )
-    parser.add_argument(
-        "--json",
-        default=False,
-        action="store_true",
-        help="Output structured JSON instead of formatted text",
-    )
 
     # Quick calculation mode
-    parser.add_argument("--design", type=str, default="superiority",
-                        choices=["superiority", "non_inferiority", "equivalence"])
-    parser.add_argument("--endpoint", type=str, default="continuous",
-                        choices=["continuous", "binary", "time_to_event"])
-    parser.add_argument("--alpha", type=float, default=0.05)
-    parser.add_argument("--power", type=float, default=0.80)
-    parser.add_argument("--delta", type=float, default=None)
-    parser.add_argument("--sigma", type=float, default=None)
-    parser.add_argument("--p-control", type=float, default=None)
-    parser.add_argument("--p-treatment", type=float, default=None)
-    parser.add_argument("--hr", type=float, default=None, help="Hazard ratio")
-    parser.add_argument("--margin", type=float, default=None)
-    parser.add_argument("--dropout", type=float, default=0.10)
-    parser.add_argument("--allocation", type=float, default=1.0)
-    parser.add_argument("--sided", type=str, default="two-sided",
-                        choices=["one-sided", "two-sided"])
-    parser.add_argument("--accrual", type=float, default=None,
-                        help="Accrual period in months (for time-to-event)")
-    parser.add_argument("--followup", type=float, default=None,
-                        help="Follow-up period in months (for time-to-event)")
-    parser.add_argument("--median-survival", type=float, default=None,
-                        help="Median survival in control arm, months (for time-to-event)")
     parser.add_argument(
         "--log-level", type=str, default="INFO",
         choices=list(LOG_LEVELS.keys()),
         help="Logging level (default: INFO)",
     )
+    
     parser.add_argument(
         "--config",
         type=str,
-        default="/Users/yuz/Work/Projects/clinical_trial_agent/config.template.yaml",
+        default="/data/yuz/agent_system/clinical_trial_agent/config.template.yaml",
         metavar="PATH",
         help="Path to YAML config file (see config.template.yaml)",
     )
