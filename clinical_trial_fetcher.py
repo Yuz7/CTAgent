@@ -141,6 +141,34 @@ class ClinicalTrialsClient:
         )
         return self._extract_sample_size_evidence_from_studies(studies)
 
+    def fetch_eligibility_evidence(       #抓取对象信息
+        self,
+        drug_name: str,
+        disease_name: str,
+        max_results: int = 100,
+        phase: Optional[str] = None,
+    ) -> list[dict]:
+        """
+        从 ClinicalTrials.gov 历史试验中提取实验对象和入组/排除标准相关证据。
+
+        这些字段来自历史试验的 protocolSection，不等同于新试验的最终入组标准。
+        调用方应将其视为 eligibility evidence，再交给 LLM 归纳总结为 patient selection rules。
+        """
+        studies = self._search_studies(
+            disease_name=disease_name,
+            drug_name=drug_name,
+            max_results=max_results,
+            phase=phase,
+        )
+
+        eligibility_evidence = []
+        for study in studies:
+            evidence = self._extract_eligibility_evidence_from_study(study)
+            if evidence:
+                eligibility_evidence.append(evidence)
+
+        return eligibility_evidence
+    
     def _search_studies(
         self,
         disease_name: str,
@@ -197,7 +225,83 @@ class ClinicalTrialsClient:
             )
             for endpoint in endpoints
         ]
+    def _extract_eligibility_evidence_from_study(self, study: dict) -> Optional[dict]:  #extract_eligibility_evidence_from_study&extract_intervention_names
+        """Extract patient population and eligibility evidence from one CT.gov study."""
+        protocol = study.get("protocolSection", {})
 
+        identification = protocol.get("identificationModule", {}) or {}
+        status_module = protocol.get("statusModule", {}) or {}
+        conditions_module = protocol.get("conditionsModule", {}) or {}
+        design_module = protocol.get("designModule", {}) or {}
+        enrollment_info = design_module.get("enrollmentInfo", {}) or {}
+        eligibility_module = protocol.get("eligibilityModule", {}) or {}
+
+        nct_id = identification.get("nctId", "") or ""
+        eligibility_criteria = eligibility_module.get("eligibilityCriteria", "") or ""
+        study_population = eligibility_module.get("studyPopulation", "") or ""
+        sampling_method = eligibility_module.get("samplingMethod", "") or ""
+
+        minimum_age = eligibility_module.get("minimumAge", "") or ""
+        maximum_age = eligibility_module.get("maximumAge", "") or ""
+        sex = eligibility_module.get("sex", "") or ""
+        gender_based = eligibility_module.get("genderBased")
+        gender_description = eligibility_module.get("genderDescription", "") or ""
+        healthy_volunteers = eligibility_module.get("healthyVolunteers")
+        std_ages = eligibility_module.get("stdAges", []) or []
+
+        has_population_evidence = any(
+            [
+                eligibility_criteria,
+                study_population,
+                sampling_method,
+                minimum_age,
+                maximum_age,
+                sex,
+                healthy_volunteers is not None,
+                std_ages,
+            ]
+        )
+        if not has_population_evidence:
+            return None
+
+        return {
+            "nct_id": nct_id,
+            "brief_title": identification.get("briefTitle", "") or "",
+            "official_title": identification.get("officialTitle", "") or "",
+            "overall_status": status_module.get("overallStatus", "") or "",
+            "conditions": conditions_module.get("conditions", []) or [],
+            "interventions": self._extract_intervention_names(protocol),
+            "phase": self._extract_phase(protocol),
+            "study_design": self._extract_study_design(protocol),
+            "enrollment_count": enrollment_info.get("count"),
+            "enrollment_type": enrollment_info.get("type", "") or "",
+            "eligibility_criteria": eligibility_criteria,
+            "minimum_age": minimum_age,
+            "maximum_age": maximum_age,
+            "sex": sex,
+            "gender_based": gender_based,
+            "gender_description": gender_description,
+            "healthy_volunteers": healthy_volunteers,
+            "std_ages": std_ages,
+            "study_population": study_population,
+            "sampling_method": sampling_method,
+            "source": "ClinicalTrials.gov",
+        }
+
+    @staticmethod
+    def _extract_intervention_names(protocol: dict) -> list[str]:
+        """Extract intervention names from CT.gov protocolSection."""
+        arms_interventions = protocol.get("armsInterventionsModule", {}) or {}
+        interventions = arms_interventions.get("interventions", []) or []
+
+        names = []
+        for intervention in interventions:
+            name = intervention.get("name", "")
+            if name:
+                names.append(name)
+
+        return list(dict.fromkeys(names))
+    
     def _extract_sample_size_evidence_from_studies(self, studies: list[dict]) -> dict:
         study_evidence = [
             self._extract_sample_size_evidence_from_study(study)

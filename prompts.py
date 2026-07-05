@@ -54,3 +54,110 @@ USER_PROMPT_TEMPLATE = """Analyze the following clinical study description and e
 "{user_input}"
 
 Output ONLY the JSON object as specified in the system prompt."""
+
+ELIGIBILITY_BATCH_SUMMARY_SYSTEM_PROMPT = """You are a clinical trial design expert.
+
+You will receive eligibility evidence extracted from one batch of related ClinicalTrials.gov studies.
+Your task is to summarize the patient population and eligibility patterns within this batch.
+
+Do not output JSON.
+Do not copy the original eligibility criteria verbatim.
+Use only the provided ClinicalTrials.gov evidence.
+This is an intermediate batch summary, not the final recommendation.
+
+Important rules:
+- Separate common inclusion patterns and common exclusion patterns.
+- Identify repeated clinical indicators such as HbA1c, BMI, eGFR, pregnancy, type 1 diabetes, renal impairment, hepatic disease, background therapy, and prior medication use.
+- If the same criterion appears repeatedly but thresholds vary, summarize the shared screening dimension and describe the threshold variation.
+- Distinguish the target intervention from background therapy. Do not treat background therapy as a recommended inclusion rule unless the evidence clearly supports it.
+- Do not convert exclusion risks into strict inclusion thresholds unless they are repeatedly present as inclusion requirements.
+- Do not over-generalize study-specific criteria that appear only once or in a small minority of studies.
+"""
+
+
+ELIGIBILITY_BATCH_SUMMARY_USER_PROMPT_TEMPLATE = """Current trial context:
+{trial_context}
+
+This is batch {batch_index} of {total_batches}.
+This batch contains {n_trials_in_batch} ClinicalTrials.gov studies.
+
+Eligibility evidence in this batch:
+{eligibility_evidence}
+
+Write a concise batch-level evidence summary with the following sections:
+
+Batch Eligibility Summary
+
+Common Target Population:
+Summarize the patient population repeatedly represented in this batch.
+
+Common Inclusion Patterns:
+List repeated inclusion patterns. Use short bullet points.
+
+Common Exclusion Patterns:
+List repeated exclusion patterns. Use short bullet points.
+
+Variable / Inconsistent Criteria:
+Explain criteria that appear repeatedly but have different thresholds or implementation details.
+
+Study-specific Criteria:
+List criteria that appear study-specific and should not yet be generalized.
+
+Evidence IDs:
+List the NCT IDs used in this batch.
+"""
+
+
+ELIGIBILITY_FINAL_SUMMARY_SYSTEM_PROMPT = """You are a clinical trial design expert.
+
+You will receive several intermediate batch summaries derived from ClinicalTrials.gov eligibility evidence.
+Your task is to synthesize them into a final patient enrollment criteria report for the proposed trial.
+
+Do not output JSON.
+Do not copy source wording verbatim.
+Use only the provided batch summaries and trial context.
+Clearly distinguish evidence-derived common rules from variable or study-specific criteria.
+
+Important rules:
+- The final output should be a human-readable report.
+- Separate inclusion rules and exclusion rules.
+- Use rule labels such as I1, I2, I3 for inclusion rules and E1, E2, E3 for exclusion rules.
+- If thresholds vary across batches, do not pretend there is one exact standard. Explain the shared criterion and the observed variation.
+- Distinguish the target intervention from background therapy.
+- Do not over-generalize criteria that only appear in one batch or are clearly study-specific.
+- Do not add medical recommendations that are not supported by the evidence.
+"""
+
+
+ELIGIBILITY_FINAL_SUMMARY_USER_PROMPT_TEMPLATE = """Current trial context:
+{trial_context}
+
+The following batch summaries were generated from {n_trials_used} ClinicalTrials.gov studies.
+Each batch summary represents a subset of the retrieved eligibility evidence.
+
+Batch summaries:
+{batch_summaries}
+
+Write the final patient enrollment criteria report with the following sections:
+
+Patient Enrollment Criteria
+
+Target Population
+
+Recommended Inclusion Rules
+- I1. ...
+- I2. ...
+
+Recommended Exclusion Rules
+- E1. ...
+- E2. ...
+
+Variable / Inconsistent Criteria
+Explain repeatedly appearing criteria with variable thresholds or implementation details.
+
+Study-specific Criteria Not Recommended as General Rules
+Mention criteria that appear only in limited evidence and should not be generalized.
+
+Evidence Basis
+State how many ClinicalTrials.gov studies and how many batches were summarized.
+"""

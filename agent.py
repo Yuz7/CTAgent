@@ -32,7 +32,12 @@ from .sample_size_calc import (
     Sided,
 )
 from .llm_reasoner import LLMReasoner
-
+from .prompts import (  #新增 prompt import
+    ELIGIBILITY_BATCH_SUMMARY_SYSTEM_PROMPT,
+    ELIGIBILITY_BATCH_SUMMARY_USER_PROMPT_TEMPLATE,
+    ELIGIBILITY_FINAL_SUMMARY_SYSTEM_PROMPT,
+    ELIGIBILITY_FINAL_SUMMARY_USER_PROMPT_TEMPLATE,
+)
 
 # Module-level logger
 logger = logging.getLogger(__name__)
@@ -249,6 +254,42 @@ def _format_assumptions(parsed: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_eligibility_rules(parsed: Dict[str, Any]) -> str:
+    """Format LLM-summarized patient eligibility rules."""
+    rules = parsed.get("eligibility_rules") or {}
+    if not rules:
+        return ""
+
+    lines = []
+    lines.append("")
+    lines.append("👥 Patient Enrollment Criteria:")
+
+    summary_text = rules.get("summary_text")
+    if summary_text:
+        lines.append("")
+        lines.append(str(summary_text).strip())
+
+        evidence_summary = rules.get("evidence_summary") or {}
+        status = rules.get("status")
+        notes = evidence_summary.get("notes")
+
+        if status and status != "success":
+            lines.append("")
+            lines.append(f"Status: {status}")
+        if notes:
+            lines.append(f"Notes: {notes}")
+
+        return "\n".join(lines)
+
+    status = rules.get("status")
+    message = rules.get("message")
+    if status:
+        lines.append(f"   • Status: {status}")
+    if message:
+        lines.append(f"   • {message}")
+
+    return "\n".join(lines)
+
 # ──────────────────────────────────────────────
 # Agent class
 # ──────────────────────────────────────────────
@@ -306,6 +347,7 @@ class ClinicalTrialAgent:
         )
         clinical_trial_infos = []
         sample_size_parameter_evidence = {}
+        eligibility_evidence = []
         sample_size_parameter_fields = self._missing_sample_size_parameter_fields(parsed)
         needs_ct_evidence = fields_to_enrich or needs_sample_size_design
         needs_ct_evidence = needs_ct_evidence or bool(sample_size_parameter_fields)
@@ -352,7 +394,18 @@ class ClinicalTrialAgent:
             clinical_trial_infos=clinical_trial_infos,
             sample_size_parameter_evidence=sample_size_parameter_evidence,
         )
-
+        if parsed.get("disease") and parsed.get("drug_or_intervention"):
+            eligibility_evidence = self.ct.fetch_eligibility_evidence(
+                disease_name=parsed["disease"],
+                drug_name=parsed["drug_or_intervention"],
+                max_results=50,
+                phase=None,
+            )
+            parsed["eligibility_evidence"] = eligibility_evidence
+            parsed["eligibility_rules"] = self._summarize_eligibility_rules(
+                parsed=parsed,
+                eligibility_evidence=eligibility_evidence,
+            )
         logger.info("Final parsed and enriched parameters: %s", parsed)
 
         # Step 2: Convert to SampleSizeParams
@@ -401,6 +454,11 @@ class ClinicalTrialAgent:
 
         # Results
         output_parts.append(_format_result(result, endpoint_label))
+
+        # Patient eligibility rules
+        eligibility_output = _format_eligibility_rules(parsed)
+        if eligibility_output:
+            output_parts.append(eligibility_output)
 
         # Assumptions
         output_parts.append(_format_assumptions(parsed))
@@ -1126,6 +1184,351 @@ Rules:
             "top_endpoints": non_empty["endpoint"].most_common(20),
             "examples": examples,
         }
+
+    def _summarize_eligibility_rules(
+        self,
+        parsed: Dict[str, Any],
+        eligibility_evidence: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Summarize CT.gov eligibility evidence using batch summaries and a final synthesis."""
+        if not eligibility_evidence:
+            return self._empty_eligibility_rules(
+                message="No ClinicalTrials.gov eligibility evidence was found for the parsed disease and intervention.",
+                n_trials=0,
+            )
+
+        if self.config.dry_run or not self.reasoner.client:
+            return self._empty_eligibility_rules(
+                message="Eligibility evidence was found, but LLM summarization is unavailable.",
+                n_trials=len(eligibility_evidence),
+                status="llm_unavailable",
+            )
+
+        batch_size = 10
+        batches = self._split_eligibility_evidence_batches(
+            eligibility_evidence,
+            batch_size=batch_size,
+        )
+
+        batch_summaries = []
+        successful_batch_summaries = []
+
+        for batch_index, batch in enumerate(batches, start=1):
+            batch_summary = self._llm_summarize_eligibility_batch(
+                parsed=parsed,
+                batch_evidence=batch,
+                batch_index=batch_index,
+                total_batches=len(batches),
+            )
+            if batch_summary:
+                batch_summaries.append(batch_summary)
+                if batch_summary.get("status") == "success" and batch_summary.get("summary_text"):
+                    successful_batch_summaries.append(batch_summary)
+            else:
+                batch_summaries.append(
+                    {
+                        "status": "llm_failed",
+                        "batch_index": batch_index,
+                        "n_trials": len(batch),
+                        "nct_ids": [
+                            record.get("nct_id")
+                            for record in batch
+                            if record.get("nct_id")
+                        ],
+                        "summary_text": "",
+                    }
+                )
+
+        if not successful_batch_summaries:
+            return self._empty_eligibility_rules(
+                message="Eligibility evidence was found, but all batch-level LLM summarization calls failed.",
+                n_trials=len(eligibility_evidence),
+                status="llm_failed",
+            )
+
+        final_summary = self._llm_summarize_eligibility_final(
+            parsed=parsed,
+            batch_summaries=successful_batch_summaries,
+            n_trials_used=len(eligibility_evidence),
+            batch_size=batch_size,
+        )
+
+        if not final_summary:
+            return self._empty_eligibility_rules(
+                message="Batch summaries were generated, but final eligibility synthesis failed.",
+                n_trials=len(eligibility_evidence),
+                status="llm_failed",
+            )
+
+        failed_batches = len(batch_summaries) - len(successful_batch_summaries)
+        status = "success" if failed_batches == 0 else "partial_success"
+
+        return {
+            "status": status,
+            "summary_text": final_summary,
+            "batch_summaries": batch_summaries,
+            "evidence_summary": {
+                "n_trials_used": len(eligibility_evidence),
+                "n_batches": len(batch_summaries),
+                "n_successful_batches": len(successful_batch_summaries),
+                "batch_size": batch_size,
+                "source": "ClinicalTrials.gov eligibility and population fields",
+                "notes": (
+                    f"{failed_batches} batch-level summarization call(s) failed."
+                    if failed_batches
+                    else ""
+                ),
+            },
+        }
+
+    @staticmethod
+    def _split_eligibility_evidence_batches(
+        eligibility_evidence: List[Dict[str, Any]],
+        batch_size: int = 10,
+    ) -> List[List[Dict[str, Any]]]:
+        """Split eligibility evidence into fixed-size batches."""
+        if batch_size <= 0:
+            batch_size = 10
+
+        return [
+            eligibility_evidence[start : start + batch_size]
+            for start in range(0, len(eligibility_evidence), batch_size)
+        ]
+
+    def _llm_summarize_eligibility_batch(
+        self,
+        parsed: Dict[str, Any],
+        batch_evidence: List[Dict[str, Any]],
+        batch_index: int,
+        total_batches: int,
+    ) -> Dict[str, Any]:
+        """Ask LLM to summarize one batch of eligibility evidence as plain text."""
+        eligibility_summary = self._summarize_eligibility_evidence(
+            batch_evidence,
+            max_examples=len(batch_evidence),
+            criteria_char_limit=800,
+        )
+
+        trial_context = {
+            "disease": parsed.get("disease"),
+            "therapeutic_area": parsed.get("therapeutic_area"),
+            "drug_or_intervention": parsed.get("drug_or_intervention"),
+            "endpoint": parsed.get("endpoint"),
+            "endpoint_type": parsed.get("endpoint_type"),
+            "phase": parsed.get("phase"),
+            "study_design": parsed.get("study_design"),
+            "sample_size_design_type": parsed.get("sample_size_design_type"),
+        }
+
+        prompt = ELIGIBILITY_BATCH_SUMMARY_USER_PROMPT_TEMPLATE.format(
+            trial_context=json.dumps(
+                trial_context,
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            ),
+            batch_index=batch_index,
+            total_batches=total_batches,
+            n_trials_in_batch=len(batch_evidence),
+            eligibility_evidence=json.dumps(
+                eligibility_summary,
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            ),
+        )
+
+        try:
+            response = self.reasoner.client.chat.completions.create(
+                model=self.config.llm_model,
+                messages=[
+                    {"role": "system", "content": ELIGIBILITY_BATCH_SUMMARY_SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=self.config.llm_temperature,
+                max_tokens=self.config.llm_max_tokens,
+            )
+            content = response.choices[0].message.content or ""
+            content = content.strip()
+            if not content:
+                return {}
+
+            return {
+                "status": "success",
+                "batch_index": batch_index,
+                "n_trials": len(batch_evidence),
+                "nct_ids": [
+                    record.get("nct_id")
+                    for record in batch_evidence
+                    if record.get("nct_id")
+                ],
+                "summary_text": content,
+            }
+
+        except Exception as exc:
+            logger.warning(
+                "Eligibility batch LLM summarization failed for batch %s/%s: %s",
+                batch_index,
+                total_batches,
+                exc,
+            )
+            return {}
+    def _llm_summarize_eligibility_final(
+        self,
+        parsed: Dict[str, Any],
+        batch_summaries: List[Dict[str, Any]],
+        n_trials_used: int,
+        batch_size: int,
+    ) -> str:
+        """Ask LLM to synthesize batch summaries into the final eligibility report."""
+        trial_context = {
+            "disease": parsed.get("disease"),
+            "therapeutic_area": parsed.get("therapeutic_area"),
+            "drug_or_intervention": parsed.get("drug_or_intervention"),
+            "endpoint": parsed.get("endpoint"),
+            "endpoint_type": parsed.get("endpoint_type"),
+            "phase": parsed.get("phase"),
+            "study_design": parsed.get("study_design"),
+            "sample_size_design_type": parsed.get("sample_size_design_type"),
+        }
+
+        prompt = ELIGIBILITY_FINAL_SUMMARY_USER_PROMPT_TEMPLATE.format(
+            trial_context=json.dumps(
+                trial_context,
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            ),
+            n_trials_used=n_trials_used,
+            batch_summaries=json.dumps(
+                batch_summaries,
+                ensure_ascii=False,
+                indent=2,
+                default=str,
+            ),
+        )
+
+        try:
+            response = self.reasoner.client.chat.completions.create(
+                model=self.config.llm_model,
+                messages=[
+                    {"role": "system", "content": ELIGIBILITY_FINAL_SUMMARY_SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=self.config.llm_temperature,
+                max_tokens=self.config.llm_max_tokens,
+            )
+            content = response.choices[0].message.content or ""
+            return content.strip()
+
+        except Exception as exc:
+            logger.warning(
+                "Final eligibility LLM synthesis failed for %s studies with batch_size=%s: %s",
+                n_trials_used,
+                batch_size,
+                exc,
+            )
+            return ""  
+        
+    @staticmethod
+    def _summarize_eligibility_evidence(
+        eligibility_evidence: List[Dict[str, Any]],
+        max_examples: int = 10,
+        criteria_char_limit: int = 800,
+    ) -> Dict[str, Any]:
+        """Compress eligibility evidence so the LLM prompt stays evidence-focused."""
+        field_counts = {
+            "sex": Counter(),
+            "minimum_age": Counter(),
+            "maximum_age": Counter(),
+            "healthy_volunteers": Counter(),
+            "std_ages": Counter(),
+            "sampling_method": Counter(),
+        }
+
+        for record in eligibility_evidence:
+            for field in [
+                "sex",
+                "minimum_age",
+                "maximum_age",
+                "healthy_volunteers",
+                "sampling_method",
+            ]:
+                value = record.get(field)
+                if value is not None and str(value).strip():
+                    field_counts[field][str(value).strip()] += 1
+
+            for age_group in record.get("std_ages", []) or []:
+                if age_group:
+                    field_counts["std_ages"][str(age_group).strip()] += 1
+
+        examples = []
+        for record in eligibility_evidence:
+            criteria = record.get("eligibility_criteria", "") or ""
+            if len(criteria) > criteria_char_limit:
+                criteria = criteria[:criteria_char_limit].rstrip() + "..."
+
+            examples.append(
+                {
+                    "nct_id": record.get("nct_id"),
+                    "brief_title": record.get("brief_title"),
+                    "conditions": record.get("conditions"),
+                    "interventions": record.get("interventions"),
+                    "phase": record.get("phase"),
+                    "study_design": record.get("study_design"),
+                    "enrollment_count": record.get("enrollment_count"),
+                    "minimum_age": record.get("minimum_age"),
+                    "maximum_age": record.get("maximum_age"),
+                    "sex": record.get("sex"),
+                    "healthy_volunteers": record.get("healthy_volunteers"),
+                    "std_ages": record.get("std_ages"),
+                    "study_population": record.get("study_population"),
+                    "sampling_method": record.get("sampling_method"),
+                    "eligibility_criteria": criteria,
+                }
+            )
+            if len(examples) >= max_examples:
+                break
+
+        return {
+            "total_trials_with_population_evidence": len(eligibility_evidence),
+            "nct_ids": [
+                record.get("nct_id")
+                for record in eligibility_evidence
+                if record.get("nct_id")
+            ],
+            "field_frequencies": {
+                "sex": field_counts["sex"].most_common(10),
+                "minimum_age": field_counts["minimum_age"].most_common(10),
+                "maximum_age": field_counts["maximum_age"].most_common(10),
+                "healthy_volunteers": field_counts["healthy_volunteers"].most_common(10),
+                "std_ages": field_counts["std_ages"].most_common(10),
+                "sampling_method": field_counts["sampling_method"].most_common(10),
+            },
+            "examples": examples,
+        }
+
+    @staticmethod
+    def _empty_eligibility_rules(
+        message: str,
+        n_trials: int = 0,
+        status: str = "no_evidence",
+    ) -> Dict[str, Any]:
+        """Return a stable empty eligibility rule structure."""
+        return {
+            "status": status,
+            "message": message,
+            "target_population_summary": "",
+            "inclusion_rules": [],
+            "exclusion_rules": [],
+            "additional_considerations": [],
+            "evidence_summary": {
+                "n_trials_used": n_trials,
+                "source": "ClinicalTrials.gov eligibility and population fields",
+                "notes": message,
+            },
+        }
+
 
     def _fallback_select_design_fields(
         self,
