@@ -17,9 +17,26 @@ Return ONLY a JSON object with the following fields. Do NOT include any other te
   "trial_objective": "<primary objective of the trial>",
   "endpoint": "<primary endpoint name>",
   "endpoint_type": "<endpoint type, null if not specified>",
+  "endpoint_scope": "<specific_endpoint, multiple_endpoints, all_endpoints, or unclear>",
+  "endpoint_candidates": [
+    {
+      "endpoint": "<user-explicit endpoint>",
+      "endpoint_type": "<continuous, binary, time_to_event, safety, pk_pd, composite, or unknown>",
+      "endpoint_role": "<primary, secondary, safety, exploratory, or unknown>",
+      "confidence": "<high, medium, or low>",
+      "source": "user_explicit"
+    }
+  ],
+  "use_endpoint_filter": true,
+  "endpoint_filter_keywords": ["<keywords for matching ClinicalTrials.gov outcome text>"],
+  "endpoint_filter_strength": "<strict, loose, or none>",
   "study_design": "<study design, null if not specified>",
   "sample_size_design_type": "<fixed_sample_size, group_sequential, sample_size_re_estimation, adaptive, or null if not specified>",
   "phase": "<phase I, II, III, IV, or null if not specified>",
+  "phase_scope": "<single_phase, all_phases, or unclear>",
+  "target_phases": ["<PHASE1, PHASE2, and/or PHASE3 only>"],
+  "phase_confidence": "<high, medium, or low>",
+  "phase_reason": "<brief reason for the phase interpretation>",
   "rationale": "<brief reasoning for design and endpoint choices>",
   "parameters": {
     "alpha": "<type I error, e.g. 0.05, or null if not specified>",
@@ -47,7 +64,28 @@ Return ONLY a JSON object with the following fields. Do NOT include any other te
 - If the user gives a standardized effect size, set "effect_size" and leave delta/sigma null unless explicitly stated
 - If the user gives an absolute continuous difference, set "delta"; set "sigma" only when a standard deviation is explicitly stated
 - Round numeric values to reasonable precision (3-4 significant digits)
-- The "missing_info" list should help the user understand what they need to provide"""
+- The "missing_info" list should help the user understand what they need to provide
+
+## Phase Control Fields
+- Do not include Phase IV in default target_phases
+- If the user clearly specifies one phase, set phase_scope="single_phase" and target_phases to only that phase
+- Map Phase I to ["PHASE1"], Phase II to ["PHASE2"], and Phase III to ["PHASE3"]
+- If the user asks for all phases or full clinical development, set phase_scope="all_phases" and target_phases=["PHASE1", "PHASE2", "PHASE3"]
+- If the user does not specify a phase or the phase is unclear, set phase_scope="unclear" and target_phases=["PHASE1", "PHASE2", "PHASE3"]
+- Use phase_confidence="high" for explicit phase instructions, "medium" for partially implied phase, and "low" when unclear
+- Do not collapse an unspecified user phase to one phase because it is common in ClinicalTrials.gov
+
+## Endpoint Control Fields
+- endpoint_scope="specific_endpoint" when the user names one concrete endpoint; "multiple_endpoints" when the user names multiple concrete endpoints; "all_endpoints" for broad efficacy, safety, or clinical benefit without concrete endpoints; otherwise "unclear"
+- endpoint_candidates must include only user-explicit endpoints from the first parse step; do not invent common endpoints
+- If the user explicitly names multiple endpoints, include all of them in endpoint_candidates
+- If the user explicitly says HbA1c, body weight, and adverse events, include all three endpoint candidates
+- If the user only says efficacy or safety without a concrete endpoint, endpoint_candidates=[] and use_endpoint_filter=false
+- endpoint_type is the statistical type of the endpoint; do not confuse it with the endpoint name
+- Set use_endpoint_filter=true for specific_endpoint or multiple_endpoints; otherwise false
+- Use endpoint_filter_strength="strict" for a specific endpoint, "loose" for multiple endpoints, and "none" for all_endpoints or unclear
+- endpoint_filter_keywords should contain matching terms for explicit endpoints only, e.g. HbA1c reduction -> ["HbA1c", "glycated hemoglobin", "hemoglobin A1c"]; overall survival -> ["overall survival", "OS"]
+- Phase I endpoint filtering special handling is decided by agent.py; do not execute that filtering in this prompt"""
 
 USER_PROMPT_TEMPLATE = """Analyze the following clinical study description and extract parameters for clinical trial design:
 

@@ -11,9 +11,11 @@ The main agent class that coordinates the full pipeline:
 
 import logging
 import json
+import re
 import shutil
 import subprocess
 import tempfile
+import copy
 from dataclasses import dataclass
 from collections import Counter
 from pathlib import Path
@@ -259,6 +261,8 @@ def _format_eligibility_rules(parsed: Dict[str, Any]) -> str:
     rules = parsed.get("eligibility_rules") or {}
     if not rules:
         return ""
+    if isinstance(rules, dict) and "summary_text" in rules:
+        return str(rules.get("summary_text") or "").strip()
 
     lines = []
     lines.append("")
@@ -395,16 +399,8 @@ class ClinicalTrialAgent:
             sample_size_parameter_evidence=sample_size_parameter_evidence,
         )
         if parsed.get("disease") and parsed.get("drug_or_intervention"):
-            eligibility_evidence = self.ct.fetch_eligibility_evidence(
-                disease_name=parsed["disease"],
-                drug_name=parsed["drug_or_intervention"],
-                max_results=50,
-                phase=None,
-            )
-            parsed["eligibility_evidence"] = eligibility_evidence
-            parsed["eligibility_rules"] = self._summarize_eligibility_rules(
-                parsed=parsed,
-                eligibility_evidence=eligibility_evidence,
+            parsed["eligibility_rules"] = self._summarize_eligibility_rules_by_phase(
+                parsed
             )
         logger.info("Final parsed and enriched parameters: %s", parsed)
 
@@ -1185,6 +1181,197 @@ Rules:
             "examples": examples,
         }
 
+    def _normalize_phase_name(self, value: Any) -> Optional[str]:
+        """Normalize phase labels to PHASE1/2/3; exclude PHASE4."""
+        phase_text = re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+        if phase_text in {"EARLYPHASE1", "PHASE1", "PHASEI"}:
+            return "PHASE1"
+        if phase_text in {"PHASE2", "PHASEII"}:
+            return "PHASE2"
+        if phase_text in {"PHASE3", "PHASEIII"}:
+            return "PHASE3"
+        return None
+
+    def _resolve_target_phases(self, parsed: Dict[str, Any]) -> List[str]:
+        """Resolve requested eligibility phases, defaulting to Phase I-III."""
+        default_phases = ["PHASE1", "PHASE2", "PHASE3"]
+        phase_scope = str(parsed.get("phase_scope") or "").lower()
+        if phase_scope in {"all_phases", "unclear"}:
+            return default_phases
+
+        raw_target_phases = parsed.get("target_phases") or []
+        if isinstance(raw_target_phases, str):
+            raw_target_phases = [raw_target_phases]
+
+        target_phases = []
+        for phase in raw_target_phases:
+            normalized = self._normalize_phase_name(phase)
+            if normalized and normalized not in target_phases:
+                target_phases.append(normalized)
+        if target_phases:
+            return target_phases
+
+        normalized_phase = self._normalize_phase_name(parsed.get("phase"))
+        if normalized_phase:
+            return [normalized_phase]
+
+        return default_phases
+
+    def _should_use_endpoint_filter_for_phase(
+        self,
+        parsed: Dict[str, Any],
+        phase: str,
+    ) -> bool:
+        """Endpoint filter is phase-specific; Phase I keeps endpoint as context only."""
+        if parsed.get("use_endpoint_filter") is not True:
+            return False
+        endpoint_scope = str(parsed.get("endpoint_scope") or "").lower()
+        if endpoint_scope in {"unclear", "all_endpoints"}:
+            return False
+        if phase == "PHASE1":
+            return False
+        return phase in {"PHASE2", "PHASE3"} and endpoint_scope in {
+            "specific_endpoint",
+            "multiple_endpoints",
+        }
+
+    def _summarize_eligibility_rules_by_phase(
+        self,
+        parsed: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Fetch and summarize eligibility evidence separately for each target phase."""
+        target_phases = self._resolve_target_phases(parsed)
+        rules_by_phase = {}
+
+        for phase in target_phases:
+            phase_parsed = copy.deepcopy(parsed)
+            phase_parsed["phase"] = phase
+            phase_parsed["current_phase"] = phase
+            phase_parsed["target_phases"] = target_phases
+
+            use_filter = self._should_use_endpoint_filter_for_phase(parsed, phase)
+            strength = parsed.get("endpoint_filter_strength", "none") or "none"
+            if parsed.get("endpoint_scope") == "multiple_endpoints":
+                strength = "loose"
+            phase_parsed["use_endpoint_filter"] = use_filter
+            phase_parsed["endpoint_filter_strength"] = strength if use_filter else "none"
+
+            eligibility_evidence = self.ct.fetch_eligibility_evidence(
+                disease_name=parsed["disease"],
+                drug_name=parsed["drug_or_intervention"],
+                max_results=50,
+                phase=phase,
+                include_phase_agnostic=True,
+                endpoint_candidates=parsed.get("endpoint_candidates", []),
+                use_endpoint_filter=use_filter,
+                endpoint_filter_keywords=parsed.get("endpoint_filter_keywords", []),
+                endpoint_filter_strength=strength,
+            )
+
+            if not eligibility_evidence:
+                rules_by_phase[phase] = {
+                    "status": "no_evidence",
+                    "summary_text": (
+                        "No eligible ClinicalTrials.gov eligibility evidence was found "
+                        "for this phase after phase and endpoint filtering."
+                    ),
+                    "current_phase": phase,
+                    "n_trials_used": 0,
+                    "endpoint_filter_enabled": use_filter,
+                    "endpoint_filter_strength": strength if use_filter else "none",
+                    "evidence_summary": {
+                        "n_trials_used": 0,
+                        "source": "ClinicalTrials.gov eligibility and population fields",
+                        "notes": "No evidence after phase and endpoint filtering.",
+                    },
+                }
+                continue
+
+            phase_rules = self._summarize_eligibility_rules(
+                parsed=phase_parsed,
+                eligibility_evidence=eligibility_evidence,
+            )
+            phase_rules["current_phase"] = phase
+            phase_rules["n_trials_used"] = (
+                phase_rules.get("evidence_summary", {}).get("n_trials_used")
+                or len(eligibility_evidence)
+            )
+            phase_rules["endpoint_filter_enabled"] = use_filter
+            phase_rules["endpoint_filter_strength"] = strength if use_filter else "none"
+            rules_by_phase[phase] = phase_rules
+
+        n_trials_used = sum(
+            int((rules_by_phase.get(phase) or {}).get("n_trials_used") or 0)
+            for phase in target_phases
+        )
+        statuses = [
+            (rules_by_phase.get(phase) or {}).get("status", "no_evidence")
+            for phase in target_phases
+        ]
+        if statuses and all(status == "success" for status in statuses):
+            status = "success"
+        elif statuses and all(status == "no_evidence" for status in statuses):
+            status = "no_evidence"
+        else:
+            status = "partial_success"
+
+        return {
+            "status": status,
+            "summary_text": self._format_eligibility_rules_by_phase(
+                rules_by_phase=rules_by_phase,
+                target_phases=target_phases,
+            ),
+            "by_phase": rules_by_phase,
+            "target_phases": target_phases,
+            "n_phases": len(target_phases),
+            "n_trials_used": n_trials_used,
+        }
+
+    def _format_eligibility_rules_by_phase(
+        self,
+        rules_by_phase: Dict[str, Dict[str, Any]],
+        target_phases: List[str],
+    ) -> str:
+        """Combine phase-specific eligibility summaries for the existing output slot."""
+        phase_labels = {
+            "PHASE1": "Phase I",
+            "PHASE2": "Phase II",
+            "PHASE3": "Phase III",
+        }
+        sections = []
+        for phase in target_phases:
+            phase_rules = rules_by_phase.get(phase) or {}
+            n_trials = phase_rules.get("n_trials_used")
+            if n_trials is None:
+                n_trials = (
+                    phase_rules.get("evidence_summary", {}).get("n_trials_used", 0)
+                )
+            endpoint_filter = (
+                "enabled" if phase_rules.get("endpoint_filter_enabled") else "disabled"
+            )
+            summary_text = (
+                phase_rules.get("summary_text")
+                or phase_rules.get("message")
+                or (
+                    "No eligible ClinicalTrials.gov eligibility evidence was found "
+                    "for this phase after phase and endpoint filtering."
+                )
+            )
+            label = phase_labels.get(phase, phase)
+            sections.append(
+                "\n".join(
+                    [
+                        "==============================",
+                        f"{label} Patient Enrollment Criteria",
+                        "==============================",
+                        f"Evidence used: n = {n_trials}",
+                        f"Endpoint filtering: {endpoint_filter}",
+                        str(summary_text).strip(),
+                    ]
+                )
+            )
+        return "\n\n".join(sections)
+
     def _summarize_eligibility_rules(
         self,
         parsed: Dict[str, Any],
@@ -1316,6 +1503,13 @@ Rules:
             "endpoint": parsed.get("endpoint"),
             "endpoint_type": parsed.get("endpoint_type"),
             "phase": parsed.get("phase"),
+            "current_phase": parsed.get("current_phase"),
+            "phase_scope": parsed.get("phase_scope"),
+            "target_phases": parsed.get("target_phases"),
+            "endpoint_scope": parsed.get("endpoint_scope"),
+            "endpoint_candidates": parsed.get("endpoint_candidates"),
+            "use_endpoint_filter": parsed.get("use_endpoint_filter"),
+            "endpoint_filter_strength": parsed.get("endpoint_filter_strength"),
             "study_design": parsed.get("study_design"),
             "sample_size_design_type": parsed.get("sample_size_design_type"),
         }
@@ -1388,6 +1582,13 @@ Rules:
             "endpoint": parsed.get("endpoint"),
             "endpoint_type": parsed.get("endpoint_type"),
             "phase": parsed.get("phase"),
+            "current_phase": parsed.get("current_phase"),
+            "phase_scope": parsed.get("phase_scope"),
+            "target_phases": parsed.get("target_phases"),
+            "endpoint_scope": parsed.get("endpoint_scope"),
+            "endpoint_candidates": parsed.get("endpoint_candidates"),
+            "use_endpoint_filter": parsed.get("use_endpoint_filter"),
+            "endpoint_filter_strength": parsed.get("endpoint_filter_strength"),
             "study_design": parsed.get("study_design"),
             "sample_size_design_type": parsed.get("sample_size_design_type"),
         }

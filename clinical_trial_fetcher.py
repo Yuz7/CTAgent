@@ -147,6 +147,11 @@ class ClinicalTrialsClient:
         disease_name: str,
         max_results: int = 100,
         phase: Optional[str] = None,
+        endpoint_candidates: Optional[list[dict]] = None,
+        use_endpoint_filter: bool = False,
+        endpoint_filter_keywords: Optional[list[str]] = None,
+        endpoint_filter_strength: str = "none",
+        include_phase_agnostic: bool = False,
     ) -> list[dict]:
         """
         从 ClinicalTrials.gov 历史试验中提取实验对象和入组/排除标准相关证据。
@@ -160,14 +165,230 @@ class ClinicalTrialsClient:
             max_results=max_results,
             phase=phase,
         )
+        if include_phase_agnostic and phase:
+            common_studies = self._search_studies(
+                disease_name=disease_name,
+                drug_name=drug_name,
+                max_results=max_results,
+                phase=None,
+            )
+            common_studies = [
+                study
+                for study in common_studies
+                if self._study_applies_to_phase(study, phase)
+            ]
+            studies = self._deduplicate_studies_by_nct_id(studies + common_studies)
+            studies = [
+                study
+                for study in studies
+                if self._study_applies_to_phase(study, phase)
+            ]
+
+        if use_endpoint_filter:
+            studies = self._filter_studies_by_endpoint(
+                studies=studies,
+                endpoint_candidates=endpoint_candidates,
+                endpoint_filter_keywords=endpoint_filter_keywords,
+                endpoint_filter_strength=endpoint_filter_strength,
+            )
 
         eligibility_evidence = []
         for study in studies:
             evidence = self._extract_eligibility_evidence_from_study(study)
+            if not evidence or not str(
+                evidence.get("eligibility_criteria") or ""
+            ).strip():
+                continue
+
+            endpoint_metadata = study.get("_endpoint_filter_metadata")
+            if endpoint_metadata:
+                evidence["endpoint_relevance_score"] = endpoint_metadata.get("score", 0)
+                evidence["matched_endpoints"] = endpoint_metadata.get(
+                    "matched_endpoints", []
+                )
+                evidence["matched_keywords"] = endpoint_metadata.get(
+                    "matched_keywords", []
+                )
+
             if evidence:
                 eligibility_evidence.append(evidence)
+            if len(eligibility_evidence) >= max_results:
+                break
 
         return eligibility_evidence
+
+    def _normalize_study_phases(self, study: dict) -> set[str]:
+        """Return CT.gov phases as PHASE1/2/3/4, or UNKNOWN when absent."""
+        protocol = study.get("protocolSection", {}) or {}
+        design_module = protocol.get("designModule", {}) or {}
+        raw_phases = design_module.get("phases", []) or []
+        if isinstance(raw_phases, str):
+            raw_phases = [raw_phases]
+        if not raw_phases:
+            extracted_phase = self._extract_phase(protocol)
+            raw_phases = [extracted_phase] if extracted_phase else []
+
+        normalized = set()
+        unknown_markers = {
+            "",
+            "NA",
+            "N/A",
+            "N_A",
+            "NOT_APPLICABLE",
+            "NOT APPLICABLE",
+            "NOTAPPLICABLE",
+            "UNKNOWN",
+        }
+
+        for raw_phase in raw_phases:
+            phase_text = str(raw_phase or "").strip()
+            phase_upper = phase_text.upper().replace("-", "_")
+            phase_marker = re.sub(r"[\s/]+", "_", phase_upper)
+            if phase_marker in unknown_markers:
+                continue
+
+            searchable = re.sub(r"[^A-Z0-9]+", " ", phase_upper)
+            if "EARLY PHASE1" in searchable or "EARLY PHASE 1" in searchable:
+                normalized.add("PHASE1")
+            for phase_number in range(1, 5):
+                if re.search(rf"\bPHASE\s*{phase_number}\b", searchable):
+                    normalized.add(f"PHASE{phase_number}")
+
+        return normalized or {"UNKNOWN"}
+
+    def _study_applies_to_phase(self, study: dict, target_phase: str) -> bool:
+        """Return whether a study can provide evidence for the target phase."""
+        target = self._normalize_target_phase(target_phase)
+        if not target:
+            return False
+
+        study_phases = self._normalize_study_phases(study)
+        if "UNKNOWN" in study_phases:
+            return True
+        return target in study_phases
+
+    def _is_phase_agnostic_study(self, study: dict) -> bool:
+        """Return True for phase-missing, Not Applicable, or unknown studies."""
+        return self._normalize_study_phases(study) == {"UNKNOWN"}
+
+    def _deduplicate_studies_by_nct_id(self, studies: list[dict]) -> list[dict]:
+        """Deduplicate studies by NCT ID while preserving order."""
+        deduplicated = []
+        seen_nct_ids = set()
+        for study in studies:
+            nct_id = (
+                study.get("protocolSection", {})
+                .get("identificationModule", {})
+                .get("nctId", "")
+            )
+            if nct_id:
+                if nct_id in seen_nct_ids:
+                    continue
+                seen_nct_ids.add(nct_id)
+            deduplicated.append(study)
+        return deduplicated
+
+    def _collect_study_outcome_text(self, study: dict) -> str:
+        """Collect protocol outcome text for endpoint matching."""
+        text_parts = []
+        for endpoint in self._extract_endpoints(study):
+            text_parts.extend(
+                [
+                    endpoint.measure,
+                    endpoint.description,
+                    endpoint.time_frame,
+                ]
+            )
+        return " ".join(part for part in text_parts if part).lower()
+
+    def _score_study_endpoint_relevance(
+        self,
+        study: dict,
+        endpoint_candidates: Optional[list[dict]],
+        endpoint_filter_keywords: Optional[list[str]],
+    ) -> dict:
+        """Score whether study outcomes mention requested endpoints."""
+        outcome_text = self._collect_study_outcome_text(study)
+        normalized_outcome_text = self._normalize_text(outcome_text)
+        matched_endpoints = []
+        matched_keywords = []
+        score = 0
+
+        for candidate in endpoint_candidates or []:
+            endpoint = str(candidate.get("endpoint", "") or "").strip()
+            if not endpoint:
+                continue
+            endpoint_lower = endpoint.lower()
+            endpoint_normalized = self._normalize_text(endpoint)
+            if endpoint_lower in outcome_text or (
+                endpoint_normalized and endpoint_normalized in normalized_outcome_text
+            ):
+                score += 2
+                matched_endpoints.append(endpoint)
+
+        for keyword in endpoint_filter_keywords or []:
+            keyword_text = str(keyword or "").strip()
+            if not keyword_text:
+                continue
+            keyword_lower = keyword_text.lower()
+            keyword_normalized = self._normalize_text(keyword_text)
+            if keyword_lower in outcome_text or (
+                keyword_normalized and keyword_normalized in normalized_outcome_text
+            ):
+                score += 1
+                matched_keywords.append(keyword_text)
+
+        return {
+            "score": score,
+            "matched_endpoints": list(dict.fromkeys(matched_endpoints)),
+            "matched_keywords": list(dict.fromkeys(matched_keywords)),
+        }
+
+    def _filter_studies_by_endpoint(
+        self,
+        studies: list[dict],
+        endpoint_candidates: Optional[list[dict]],
+        endpoint_filter_keywords: Optional[list[str]],
+        endpoint_filter_strength: str,
+    ) -> list[dict]:
+        """Filter studies by simple outcome-text endpoint matches."""
+        strength = (endpoint_filter_strength or "none").lower()
+        if strength == "none":
+            return studies
+        if not endpoint_candidates and not endpoint_filter_keywords:
+            return studies
+        if strength not in {"strict", "loose"}:
+            return studies
+
+        filtered_studies = []
+        for study in studies:
+            relevance = self._score_study_endpoint_relevance(
+                study=study,
+                endpoint_candidates=endpoint_candidates,
+                endpoint_filter_keywords=endpoint_filter_keywords,
+            )
+            if relevance["score"] > 0:
+                study["_endpoint_filter_metadata"] = relevance
+                filtered_studies.append(study)
+        return filtered_studies
+
+    @staticmethod
+    def _normalize_target_phase(phase: str) -> str:
+        """Normalize user/agent phase labels to CT.gov-style PHASE1/2/3/4."""
+        phase_text = str(phase or "").upper()
+        phase_text = phase_text.replace("-", " ").replace("_", " ")
+        phase_text = re.sub(r"\s+", " ", phase_text).strip()
+        phase_compact = phase_text.replace(" ", "")
+
+        if phase_compact in {"EARLYPHASE1", "PHASE1", "PHASEI"}:
+            return "PHASE1"
+        if phase_compact in {"PHASE2", "PHASEII"}:
+            return "PHASE2"
+        if phase_compact in {"PHASE3", "PHASEIII"}:
+            return "PHASE3"
+        if phase_compact in {"PHASE4", "PHASEIV"}:
+            return "PHASE4"
+        return ""
     
     def _search_studies(
         self,
